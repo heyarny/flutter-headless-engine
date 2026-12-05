@@ -65,10 +65,11 @@ test "$(git rev-parse HEAD)" = "$revision"
 
 cd engine/src
 build=out/headless_release
+# The upstream Linux x64 test targets pull in ANGLE and Wayland.
 ./flutter/tools/gn --target-os=linux --linux-cpu="$cpu" \
   --runtime-mode=release --target-dir=headless_release \
   --embedder-for-target --disable-desktop-embeddings --no-build-glfw-shell \
-  --prebuilt-dart-sdk --no-lto
+  --prebuilt-dart-sdk --no-enable-unittests --no-lto
 "$sdk/third_party/ninja/ninja" -C "$build" -j "$(nproc)" \
   flutter/shell/platform/embedder:flutter_engine
 

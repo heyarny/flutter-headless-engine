@@ -6,9 +6,11 @@ revision=$2
 platform=$3
 output=$4
 sdk=/opt/flutter
+# Flutter's native x64 configuration sets the headless ANGLE defaults.
+# ARM64 needs an explicit CPU because Flutter GN defaults to x64 on Linux.
 case "$platform" in
-  linux/arm64) cpu=arm64 ;;
-  linux/amd64) cpu=x64 ;;
+  linux/arm64) gn_target=(--target-os=linux --linux-cpu=arm64) ;;
+  linux/amd64) gn_target=() ;;
   *) printf 'Unsupported platform %s\n' "$platform" >&2; exit 2 ;;
 esac
 
@@ -65,8 +67,7 @@ test "$(git rev-parse HEAD)" = "$revision"
 
 cd engine/src
 build=out/headless_release
-# The upstream Linux x64 test targets pull in ANGLE and Wayland.
-./flutter/tools/gn --target-os=linux --linux-cpu="$cpu" \
+./flutter/tools/gn "${gn_target[@]}" \
   --runtime-mode=release --target-dir=headless_release \
   --embedder-for-target --disable-desktop-embeddings --no-build-glfw-shell \
   --prebuilt-dart-sdk --no-enable-unittests --no-lto

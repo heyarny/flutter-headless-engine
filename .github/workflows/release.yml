@@ -1,0 +1,157 @@
+name: Release headless Flutter engine
+
+on:
+  schedule:
+    - cron: '29 5 * * *'
+  workflow_dispatch:
+    inputs:
+      flutter_version:
+        description: 'Stable Flutter SDK version starting at 3.50.1. Leave blank for the next unpublished version.'
+        type: string
+        required: false
+      publish:
+        description: 'Publish a GitHub Release after both archives pass verification'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-release
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      framework: ${{ steps.release.outputs.framework }}
+      revision: ${{ steps.release.outputs.revision }}
+      artifact: ${{ steps.release.outputs.artifact }}
+      reuse_from: ${{ steps.release.outputs.reuse_from }}
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+      - name: Select a stable SDK version
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.flutter_version }}
+          PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            > "$RUNNER_TEMP/engine-releases.json"
+          args=(--version "$REQUESTED_VERSION" --releases "$RUNNER_TEMP/engine-releases.json")
+          if [[ -n "$REQUESTED_VERSION" && "$PUBLISH" != true ]]; then
+            args+=(--allow-published)
+          fi
+          release=$(python3 scripts/flutter_release.py select "${args[@]}")
+          if [[ -n "$release" ]]; then
+            printf '%s\n' "$release" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo 'No unpublished Flutter version selected.'
+          fi
+
+  build:
+    needs: select
+    if: needs.select.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ${{ vars.ENGINE_AMD64_RUNNER || 'ubuntu-24.04' }}
+            machine: x86_64
+          - arch: arm64
+            runner: ${{ vars.ENGINE_ARM64_RUNNER || 'ubuntu-24.04-arm' }}
+            machine: aarch64
+    runs-on: ${{ needs.select.outputs.reuse_from != '' && 'ubuntu-24.04' || matrix.runner }}
+    timeout-minutes: 180
+    env:
+      ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
+      VERSION: ${{ needs.select.outputs.version }}
+      FRAMEWORK: ${{ needs.select.outputs.framework }}
+      REVISION: ${{ needs.select.outputs.revision }}
+      ARTIFACT: ${{ needs.select.outputs.artifact }}
+      REUSE_FROM: ${{ needs.select.outputs.reuse_from }}
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+      - name: Download an already published engine archive
+        if: env.REUSE_FROM != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="$ARTIFACT-linux-$ARCH.tar.xz"
+          gh release download "$REUSE_FROM" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "$archive" --pattern "$archive.sha256"
+      - name: Build and verify the native release library
+        if: env.REUSE_FROM == ''
+        run: |
+          test "$(uname -m)" = "$MACHINE"
+          df -h .
+          docker buildx build --progress=plain --platform "linux/$ARCH" \
+            --target engine-artifact \
+            --build-arg "FLUTTER_VERSION=$VERSION" --build-arg "FLUTTER_REVISION=$FRAMEWORK" \
+            --build-arg "ENGINE_REVISION=$REVISION" \
+            --output "type=local,dest=$RUNNER_TEMP/engine" .
+      - name: Package the library and checksum
+        if: env.REUSE_FROM == ''
+        run: |
+          mkdir -p dist
+          archive="$ARTIFACT-linux-$ARCH.tar.xz"
+          tar -cJf "dist/$archive" -C "$RUNNER_TEMP/engine" .
+          cd dist
+          sha256sum "$archive" > "$archive.sha256"
+      - name: Verify the engine archive
+        run: |
+          python3 scripts/flutter_release.py verify-archive \
+            "$REVISION" "linux/$ARCH" "dist/$ARTIFACT-linux-$ARCH.tar.xz"
+      - uses: actions/upload-artifact@v7.0.0
+        with:
+          name: engine-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    needs: [select, build]
+    if: github.event_name == 'schedule' || inputs.publish == true
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.select.outputs.version }}
+      REVISION: ${{ needs.select.outputs.revision }}
+      ARTIFACT: ${{ needs.select.outputs.artifact }}
+      REUSE_FROM: ${{ needs.select.outputs.reuse_from }}
+    steps:
+      - uses: actions/download-artifact@v8.0.0
+        with:
+          pattern: engine-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Verify both archives and publish one release
+        working-directory: dist
+        run: |
+          archives=("$ARTIFACT-linux-amd64.tar.xz" "$ARTIFACT-linux-arm64.tar.xz")
+          files=()
+          for archive in "${archives[@]}"; do
+            sha256sum --check "$archive.sha256"
+            files+=("$archive" "$archive.sha256")
+          done
+          notes="Includes Linux AMD64 and ARM64 release libraries for Flutter $VERSION, with official engine commit $REVISION."
+          if [[ -n "$REUSE_FROM" ]]; then
+            notes+=" Both libraries are identical to the archives published for Flutter $REUSE_FROM."
+          fi
+          gh release create "$VERSION" "${files[@]}" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Headless Flutter Engine $VERSION" --notes "$notes"

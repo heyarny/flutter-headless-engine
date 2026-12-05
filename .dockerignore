@@ -1,0 +1,5 @@
+**
+!Dockerfile
+!scripts/
+!scripts/build-engine.sh
+!scripts/flutter_release.py
